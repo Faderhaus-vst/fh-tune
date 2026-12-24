@@ -225,18 +225,23 @@ void TuneDsp::reset()
             std::fill (c.begin(), c.end(), 0.0f);
         std::fill (s->wsum.begin(), s->wsum.end(), 0.0f);
         s->nextSyn = 0.0;
+        s->lastExact = -1.0e18;
     }
 
     written = 0;
     hopCounter = 0;
     markHead = markCount = 0;
     lastMarkPos = 0;
+    shiftHead = shiftCount = 0;
+    detCentre = 0.0;
     lp1 = lp2 = 0.0f;
     period = 0.0;
     voiced = false;
     missCount = 0;
     octaveCount = 0;
     target = -1;
+    heldTarget = -1;
+    unvoicedTime = 1.0;
     shift = 0.0;
     correction = noteAge = pitchNow = noteSmooth = centre1 = centre2 = 0.0;
     mixValue.setCurrentAndTargetValue (cur.mix);
@@ -305,13 +310,16 @@ void TuneDsp::runDetector()
     // Live: Fenster endet beim neuesten Sample. Qualität: Fenster mittig auf dem Grain, das gerade gesetzt wird
     // (die Vorausschau reicht dafür) - die Korrektur trifft dann genau die Periode, an der gemessen wurde.
     const int total = window + lagMax;
-    const int back = qualityMode ? juce::jmax (0, halfMax - total / 2) : 0;
+    // (Mitte der Messung knapp eine Messpause vor dem Grain, damit jedes Grain schon seinen eigenen Messwert hat)
+    const int back = qualityMode ? juce::jmax (0, halfMax - hop - lagMax - window / 2) : 0;
     const int64_t start = written - back - total;
     for (int i = 0; i < total; ++i)
         analysis[(size_t) i] = mono[(size_t) ((start + i) & ringMask)];
 
     float quality = 0.0f;
     double p = detector.analyse (analysis.data(), window, lagMax, quality);
+    // Zeitpunkt, für den die Messung gilt: Mitte des verglichenen Abschnitts (Fenster plus eine Periode)
+    detCentre = (double) start + 0.5 * (window + (p > 0.0 ? p : (double) lagMax));
 
     // Oktavsprung gegenüber der letzten Periode erst glauben, wenn er 30 ms anhält - einzelne Fehlgriffe der
     // Erkennung (halbe/doppelte Periode) würden sonst als hörbarer Sprung um eine Oktave korrigiert
@@ -345,9 +353,18 @@ void TuneDsp::updateControl (bool voicedNow, double newPeriod)
         {
             voiced = true;
             noteSmooth = centre1 = centre2 = pitch;
-            target = chooseTarget (pitch, -1);
             correction = 0.0;   // Einsatz: vom gesungenen Ton aus ins Ziel (bei Speed 0 sofort)
             noteAge = 0.0;
+            target = chooseTarget (pitch, -1);
+
+            // Nur kurz unterbrochen (Konsonant, Atemgeräusch mitten im Ton) und derselbe Ton: dort weitermachen,
+            // wo die Ausgabe war - sonst rutscht jede Silbe erst von unten/oben neu ins Ziel (Ruckeln)
+            if (heldTarget >= 0 && unvoicedTime < 0.12 && chooseTarget (pitch, heldTarget) == heldTarget)
+            {
+                target = heldTarget;
+                correction = heldOutput - pitch;
+                noteAge = heldAge;
+            }
         }
 
         period = newPeriod;
@@ -401,6 +418,14 @@ void TuneDsp::updateControl (bool voicedNow, double newPeriod)
     }
     else
     {
+        if (voiced)
+        {
+            heldTarget = target;
+            heldOutput = outPitchNow;
+            heldAge = noteAge;
+            unvoicedTime = 0.0;
+        }
+        unvoicedTime += dt;
         voiced = false;
         period = 0.0;
         shift = 0.0;
@@ -410,6 +435,10 @@ void TuneDsp::updateControl (bool voicedNow, double newPeriod)
 
     lastInput = frame.input;
     lastTarget = frame.target;
+
+    shiftHistory[(size_t) shiftHead] = { detCentre, voiced ? shift : 0.0 };
+    shiftHead = (shiftHead + 1) % (int) shiftHistory.size();
+    shiftCount = juce::jmin (shiftCount + 1, (int) shiftHistory.size());
 
     const auto scope = fifo.write (fifo.getFreeSpace() > 0 ? 1 : 0);
     if (scope.blockSize1 > 0) frames[(size_t) scope.startIndex1] = frame;
@@ -447,11 +476,44 @@ void TuneDsp::placeMarks()
             }
         }
 
-        marks[(size_t) markHead] = { pos, (float) step, v };
+        // Gipfel auf den Bruchteil genau (Parabel): Grains und ihr Abstand folgen dann der echten Periode
+        double exact = (double) pos;
+        if (radius > 0)
+        {
+            const float a = lowpassed[(size_t) ((pos - 1) & ringMask)], b = lowpassed[(size_t) (pos & ringMask)],
+                        c = lowpassed[(size_t) ((pos + 1) & ringMask)];
+            const float den = a - 2.0f * b + c;
+            if (den < -1.0e-12f)
+                exact += juce::jlimit (-0.5, 0.5, 0.5 * (double) (a - c) / (double) den);
+        }
+
+        marks[(size_t) markHead] = { pos, exact, (float) step, v };
         markHead = (markHead + 1) % (int) marks.size();
         markCount = juce::jmin (markCount + 1, (int) marks.size());
         lastMarkPos = pos;
     }
+}
+
+double TuneDsp::shiftAt (double time) const noexcept
+{
+    if (shiftCount == 0)
+        return 0.0;
+    const int n = (int) shiftHistory.size();
+    const auto& newest = shiftHistory[(size_t) ((shiftHead - 1 + n) % n)];
+    if (time >= newest.time)
+        return newest.shift;
+    for (int i = 2; i <= shiftCount; ++i)
+    {
+        const auto& older = shiftHistory[(size_t) ((shiftHead - i + n) % n)];
+        if (older.time <= time)
+        {
+            const auto& newer = shiftHistory[(size_t) ((shiftHead - i + 1 + n) % n)];
+            const double span = newer.time - older.time;
+            const double a = span > 0.0 ? (time - older.time) / span : 1.0;
+            return older.shift + a * (newer.shift - older.shift);
+        }
+    }
+    return shiftHistory[(size_t) ((shiftHead - shiftCount + n) % n)].shift;
 }
 
 void TuneDsp::placeGrain (Stream& s, double shiftSt)
@@ -467,11 +529,11 @@ void TuneDsp::placeGrain (Stream& s, double shiftSt)
     // Analysemarke, die der Synthesezeit am nächsten liegt und deren Grain schon vollständig vorliegt
     const Mark* chosen = nullptr;
     double bestDist = 1.0e18;
-    int chosenHalf = 0;
+    int chosenHalf = 0, chosenIndex = 0;
     for (int i = 1; i <= markCount; ++i)
     {
         const auto& m = marks[(size_t) ((markHead - i + (int) marks.size()) % (int) marks.size())];
-        const double dist = std::abs ((double) m.pos - analysisTime);
+        const double dist = std::abs (m.exact - analysisTime);
         if (chosen != nullptr && (double) m.pos < analysisTime && dist > bestDist)
             break;   // ältere Marken liegen nur noch weiter weg
 
@@ -483,6 +545,34 @@ void TuneDsp::placeGrain (Stream& s, double shiftSt)
             bestDist = dist;
             chosen = &m;
             chosenHalf = half;
+            chosenIndex = i;
+        }
+    }
+
+    // Takt halten: liegt die Marke direkt nach der zuletzt benutzten noch nah genug (bis knapp 2/3 Periode), bleibt es
+    // bei ihr, auch wenn eine andere knapp näher wäre. Sonst kippt die Wahl bei einem Versatz um eine halbe Periode
+    // ständig hin und her - jedes Kippen ist eine doppelte oder ausgelassene Periode, also ein hörbares Stolpern.
+    if (chosen != nullptr && chosen->voiced)
+    {
+        for (int i = 1; i <= markCount; ++i)
+        {
+            const auto& m = marks[(size_t) ((markHead - i + (int) marks.size()) % (int) marks.size())];
+            if (m.exact <= s.lastExact + 0.5)
+            {
+                if (i > 1)
+                {
+                    const auto& succ = marks[(size_t) ((markHead - i + 1 + (int) marks.size()) % (int) marks.size())];
+                    const int half = juce::jmin (succ.voiced ? (int) std::lround (succ.period) : unvoicedHop, halfMax, leftRoom);
+                    if (&succ != chosen && succ.voiced && std::abs (succ.exact - analysisTime) < 0.65 * succ.period
+                        && (double) succ.pos + half * fmax + 1.0 <= (double) newest && half >= 8)
+                    {
+                        chosen = &succ;
+                        chosenHalf = half;
+                        chosenIndex = i - 1;
+                    }
+                }
+                break;
+            }
         }
     }
 
@@ -492,14 +582,28 @@ void TuneDsp::placeGrain (Stream& s, double shiftSt)
         return;
     }
 
+    s.lastExact = chosen->exact;
     const int half = chosenHalf;
-    const double ratio = std::pow (2.0, (shiftSt + s.detune * 0.01) / 12.0);
-    // Abstand = Periode der Zieltonhöhe, direkt aus der Steuerung (nicht aus der gespeicherten Periode der Marke:
-    // die kann bei Vibrato schon einige Millisekunden alt sein). Fallback beim Übergang ins Stimmlose.
+    // Abstand = echte Periode an dieser Stelle (Abstand zur nächsten Marke) geteilt durch die Verschiebung, die für
+    // genau diese Stelle gemessen wurde. Ohne Verschiebung liegen die Grains dadurch exakt im Takt des Originals
+    // und setzen es unverändert wieder zusammen - kein Stolpern durch übersprungene oder doppelte Perioden, wenn
+    // der Ton schon stimmt. Mit Verschiebung bleibt die natürliche Feinbewegung der Stimme erhalten.
     double spacing = (double) unvoicedHop;
     if (chosen->voiced)
-        spacing = voiced ? sampleRate / (440.0 * std::pow (2.0, (outPitchNow + cur.pitchSt + s.detune * 0.01 - 69.0) / 12.0))
-                         : chosen->period / ratio;
+    {
+        double local = chosen->period;
+        if (chosenIndex > 1)
+        {
+            const auto& next = marks[(size_t) ((markHead - chosenIndex + 1 + (int) marks.size()) % (int) marks.size())];
+            const double gap = next.exact - chosen->exact;
+            if (next.voiced && gap > 0.75 * chosen->period && gap < 1.33 * chosen->period)
+                local = gap;
+        }
+        // Verschiebung zur Mitte der Periode, die dieses Grain trägt
+        const double total = shiftAt (chosen->exact + 0.5 * local) + shiftSt + s.detune * 0.01;
+        // nie weiter als die Länge eines Grains springen: sonst entsteht ein Loch (Aussetzer) bis zum nächsten
+        spacing = juce::jlimit (8.0, 2.0 * half, local / std::pow (2.0, total / 12.0));
+    }
 
     // Fenster: Hann über zwei Perioden (klassisches PSOLA). Ist das Grain kürzer als zwei Perioden (tiefe Stimmen,
     // begrenzt durch die Latenz), bekommt es eine flache Mitte mit Hann-Flanken, die sich mit dem Nachbarn genau
@@ -510,11 +614,17 @@ void TuneDsp::placeGrain (Stream& s, double shiftSt)
     const int flat = half - ramp;
     const double invRamp = juce::MathConstants<double>::pi / ramp;
 
-    for (int k = -half + 1; k < half; ++k)
+    // Grain auf den Bruchteil genau setzen: ein auf ganze Samples gerundeter Abstand ließe die Periode von Grain
+    // zu Grain um bis zu ein Sample springen - bei hohen Stimmen ein hörbares Rauen ("Ruckeln") der Tonhöhe
+    const double frac = s.nextSyn - (double) centre;
+    for (int k = -half + 1; k <= half; ++k)
     {
-        const int a = std::abs (k);
+        const double u = k - frac;
+        const double a = std::abs (u);
+        if (a >= half)
+            continue;
         const auto w = a <= flat ? 1.0f : (float) (0.5 + 0.5 * std::cos ((a - flat) * invRamp));
-        const double src = (double) chosen->pos + k * f;
+        const double src = chosen->exact + u * f;
         const auto idx = (size_t) ((centre + k) & ringMask);
         if (s.mono)
             s.ola[0][idx] += w * readInterpolated (mono, src);
@@ -572,7 +682,7 @@ void TuneDsp::process (juce::AudioBuffer<float>& buffer, const Settings& setting
         placeMarks();
 
         const int64_t tau = written - 1 - latency;
-        const double mainShift = (voiced ? shift : 0.0) + cur.pitchSt;
+        const double mainShift = cur.pitchSt;   // die Korrektur holt sich placeGrain zeitrichtig aus dem Verlauf
 
         if (mainStream.nextSyn < (double) tau + 1.0)
             mainStream.nextSyn = (double) (tau + halfMax + 1);

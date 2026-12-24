@@ -99,10 +99,11 @@ public:
     int getLastTarget() const noexcept         { return lastTarget.load(); }
 
 private:
-    struct Mark { int64_t pos = 0; float period = 0.0f; bool voiced = false; };
+    struct Mark { int64_t pos = 0; double exact = 0.0; float period = 0.0f; bool voiced = false; };
 
     struct Stream
     {
+        double lastExact = -1.0e18;   // Analysemarke des letzten Grains (für den Takt-Halt)
         double nextSyn = 0.0;    // nächster Grain-Mittelpunkt (Ausgabezeit = Eingabezeit, um 'latency' verzögert)
         double delay = 0.0;      // Versatz der Analyse (Doubler)
         double detune = 0.0;     // Cent
@@ -116,6 +117,7 @@ private:
     void updateControl (bool voicedNow, double period);
     void placeMarks();
     void placeGrain (Stream&, double shiftSt);
+    double shiftAt (double time) const noexcept;
     int chooseTarget (double pitch, int current) const;
     float readInterpolated (const std::vector<float>& ring, double pos) const noexcept;
 
@@ -144,7 +146,16 @@ private:
     double pitchNow = 0.0, noteSmooth = 0.0, centre1 = 0.0, centre2 = 0.0, correction = 0.0, noteAge = 0.0, outPitchNow = 69.0;
     int target = -1;
     double shift = 0.0;           // aktuelle Verschiebung der Hauptstimme in Halbtönen
+    int heldTarget = -1;          // Ziel vor einer kurzen stimmlosen Lücke
+    double heldOutput = 0.0, heldAge = 0.0, unvoicedTime = 1.0;
     float modPhaseA = 0.0f, modPhaseB = 0.37f;
+
+    // Verlauf der Verschiebung über die Zeit (Mitte des Messfensters): jedes Grain bekommt die Verschiebung,
+    // die zu seiner eigenen Stelle gemessen wurde, nicht die vom neuesten Sample
+    struct ShiftPoint { double time = 0.0; double shift = 0.0; };
+    std::array<ShiftPoint, 128> shiftHistory {};
+    int shiftHead = 0, shiftCount = 0;
+    double detCentre = 0.0;
 
     Stream mainStream, doubleA, doubleB;
     juce::SmoothedValue<float> mixValue { 1.0f }, doublerValue { 0.0f };
